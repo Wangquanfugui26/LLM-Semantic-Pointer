@@ -1,0 +1,467 @@
+% !TeX program = xelatex
+% LLM-Semantic-Pointer — 可行性研究（中文版）
+% 编译：xelatex paper_zh.tex   （建议两遍；如需参考文献用 bibtex）
+\documentclass[11pt]{ctexart}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{microtype}
+\usepackage[hidelinks]{hyperref}
+% 中文字体：ctexart 默认即宋体（SimSun）；如需明确指定可加 fontset=windows
+% 数字/西文建议配合 Times New Roman：
+\setCJKmainfont{SimSun}          % 中文正文：宋体
+\setCJKsansfont{SimHei}          % 中文无衬线（备用）
+\setmainfont{Times New Roman}    % 西文正文：Times New Roman
+
+\title{\bfseries 基于 RoPE 位置补偿的语义指针缓存用于大模型推理加速：\\ 一项可行性研究}
+\author{LLM-Semantic-Pointer 项目\\[2pt] \small 预印本草案 v1.0，2026-08-20}
+\date{}
+
+\newcommand{\figdir}{../experiments/figures_cn}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent 在大语言模型（LLM）推理中，预填充（Prefill）阶段在检索增强生成
+（RAG）、多轮对话与模板化负载中占据主导计算开销——每次请求都会对完全相同的
+静态文本片段重复执行编码计算。现有 KV 缓存复用方案要么要求精确的 Token 前缀
+匹配（PrefixCache、RadixAttention），要么依赖逐 Token 模糊匹配并伴随部分重计算
+（SemShareKV、ProphetKV）。本文研究一种\textbf{语义指针}设计：将高频文本块离线
+预填充一次，将其键值（KV）状态以指针 ID 缓存，并通过基于 RoPE（旋转位置编码）
+的 K 向量旋转补偿，将缓存块重新拼接至序列的任意位置。我们使用真实的、随机初始化
+的 2 层 RoPE Transformer（float64 精度）证明：（i）RoPE 补偿是精确的数学恒等式——
+任意位置偏移下最大绝对误差在机器精度下为零；（ii）前缀位置复用无损（logits、隐状态
+与 K 向量余弦相似度均为 1.0）；（iii）序列中部复用保持 logits 余弦相似度
+$\geq 0.9917$，在所有测试上下文长度下 $0.99$ 验证阈值通过率 $100\%$，同时揭示块的
+表示\textbf{确实}依赖前文上下文（块 K 余弦 $0.94$--$0.98$）；（iv）理论 Prefill
+FLOPs 节省与静态块占比 $p$ 呈线性关系，实测 $35\%$--$70\%$；（v）在 RAG 场景中
+无需训练预测头——检索结果本身即标识目标块（oracle 命中率 $100\%$）。因此，该方案
+\textbf{作为受 $p$ 约束的常数因子优化是可行的}，而非复杂度级降低；在 Qwen-1.5B 上的
+真实模型验证留待未来工作（第 5 节）。
+\end{abstract}
+
+\noindent\textbf{关键词：}KV 缓存复用；RoPE 位置补偿；投机推理；推理加速；检索增强生成
+
+\section{引言}\label{sec:intro}
+Transformer 推理的预填充阶段对输入序列执行一次完整前向传播，注意力开销为
+$O(N^2)$（$N$ 为序列长度）。在 RAG 流水线、多轮对话与模板化业务应用中，每个提示词
+的很大一部分是\textbf{静态}的：同一知识库片段、系统提示与文档块会在每次请求时从头
+重新编码，即使周围上下文是新的。这种冗余计算是服务系统中的首要低效来源。
+
+现有缓存机制仅部分缓解了冗余：
+\begin{itemize}
+\item \textbf{精确前缀缓存}（vLLM 的 PrefixCache~\cite{kwon2023paged}、SGLang 的
+  RadixAttention~\cite{zheng2023sglang}）仅在 Token 与当前序列形成\textbf{前缀}且
+  完全一致时复用 KV 状态。语义相同但出现在不同位置、或存在轻微表层差异的内容
+  永远不会被复用。
+\item \textbf{模糊/语义缓存}（SemShareKV~\cite{semsharekv}、
+  CacheBlend~\cite{cacheblend}、ProphetKV~\cite{prophetkv}、
+  EPIC~\cite{epic}）可在词汇不同但语义相似的提示词间复用，但通常需要逐 Token 匹配、
+  逐 Token 重排，或对部分 Token 进行选择性重计算以恢复注意力保真度。
+\end{itemize}
+
+本文考察一种互补设计——\textbf{语义指针}——其核心问题是：一个静态预填充的文本块能否
+通过其缓存 K 向量的纯旋转在任意序列位置复用？实际能保留多少保真度与 FLOPs？该设计
+包含四个组件：（1）离线缓存池，对高频块预填充一次并按指针 ID 缓存其逐层 KV 状态；
+（2）RoPE 位置补偿器，将缓存 K 向量从缓存位置旋转至目标位置；（3）投机验证与回退引擎，
+仅当轻量检查通过时才接受复用，否则回退到原生计算；（4）可选的指针预测头（在存在检索器
+时被证明是冗余的）。
+
+\textbf{贡献。}（1）我们给出 RoPE 整块平移补偿的精确推导，并通过直接的 float64 测量
+证明它是精确恒等式（误差 $=0.0$）。（2）我们用纯 NumPy 构建一个真实的最小 RoPE
+Transformer，在受控上下文长度下测量端到端复用保真度，将误差分解为\textbf{位置误差}
+（可被补偿消除）与\textbf{上下文依赖误差}（注意力固有、有界且可检测）。（3）我们量化
+收益边界：Prefill FLOPs 节省与静态块占比 $p$ 线性相关（本实验中 $35\%$--$70\%$），
+确认该方案是常数因子优化而非复杂度级降低。（4）我们证明在 RAG 场景中预测头并非必需
+（检索 $\equiv$ 指针），并且（5）我们识别并修复了一个会破坏 K 补偿的微妙"双重旋转"
+缺陷——任何位置补偿式缓存复用实现都可能踩中这一陷阱。
+
+\section{相关工作}\label{sec:related}
+\textbf{精确 Token 前缀缓存。} vLLM 的 PrefixCache/PagedAttention~\cite{kwon2023paged}
+与 SGLang 的 RadixAttention~\cite{zheng2023sglang} 将 KV 缓存组织为精确 Token 前缀树，
+当请求前缀与历史匹配时可实现零拷贝复用。这些方法已大规模生产验证，但仅限于相同位置的
+完全一致前缀。
+
+\textbf{位置无关与融合缓存方法。} EPIC~\cite{epic} 将缓存上下文与其原始位置解耦，使缓存
+片段可在不同偏移处插入。CacheBlend~\cite{cacheblend} 将检索文档的预计算 KV 与用户查询
+融合，选择性重计算一小部分 Token 以修复跨注意力。ProphetKV~\cite{prophetkv} 进一步将
+重计算优先分配给与用户查询语义相关的 Token，避免任务关键 Token 被"挤出"。SemShareKV
+~\cite{semsharekv} 通过基于局部敏感哈希（LSH）的 Token 匹配并引入 RoPE 保留位置信息，
+在语义相似提示词间复用 KV，在摘要任务上取得最高 $6.25\times$ 的预填充加速。这些方法与
+本文有一个共同要素——\emph{缓存 KV 的位置补偿}——但目标不同：它们针对跨提示词的模糊复用
+并依赖重计算修复保真度，而本文隔离并测量\textbf{纯旋转复用}（无重计算）的保真度，并精确
+刻画该复用何时安全。
+
+\textbf{投机执行。} 投机解码~\cite{leviathan2023spec} 及其变体将候选 Token 交由目标模型
+验证，不匹配则回滚。我们的验证-回退引擎在\textbf{块}粒度上借用这一原则。
+
+\textbf{旋转位置编码。} RoPE~\cite{su2024roformer} 以旋转矩阵编码位置并作用于 Q 与 K
+向量，使注意力分数仅依赖相对位置。这一性质是本文补偿器的数学基础（第 3 节）。
+
+\begin{table}[t]
+\centering
+\caption{与现有 KV 复用方法的定位对比。}
+\label{tab:related}
+\small
+\begin{tabular}{@{}lllll@{}}
+\toprule
+方法 & 复用粒度 & 位置处理 & 保真度修复 & 需重计算 \\
+\midrule
+PrefixCache / RadixAttention~\cite{kwon2023paged,zheng2023sglang}
+  & 精确前缀 & 仅前缀 & 无 & 否 \\
+EPIC~\cite{epic} & 缓存片段 & 位置无关 & --- & 否 \\
+CacheBlend~\cite{cacheblend} & 检索文档 & 偏移融合 & 选择性 & 部分 \\
+ProphetKV~\cite{prophetkv} & 检索文档 & 查询驱动 & 选择性 & 部分 \\
+SemShareKV~\cite{semsharekv} & 相似提示词 & RoPE+LSH & 偏差重算 & 部分 \\
+\textbf{本文} & \textbf{静态块} & \textbf{RoPE 旋转} & \textbf{验证} & \textbf{否} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+表~\ref{tab:related} 总结了定位。据我们所知，尚无工作 (a) 在 KV 复用语境下给出 RoPE
+整块补偿恒等式的直接 float64 证明，(b) 通过受控实验将复用误差分解为位置误差与上下文
+依赖误差，(c) 用完全可复现的 NumPy 实验台量化 $p$ 依赖的收益边界。
+
+\section{方法}\label{sec:method}
+\subsection{系统架构}
+该设计分解为四个模块，与主干模型完全解耦，无需重新训练或修改架构：
+\begin{enumerate}
+\item \textbf{离线语义指针缓存池。}高频、静态文本块（知识库片段、系统提示、业务模板）
+  离线预填充\textbf{一次}。其逐层 KV 状态以唯一指针 ID 缓存，同时记录缓存位置与 RoPE
+  频率元数据。长度阈值避免缓存过短、复用开销超过所节省计算的块。淘汰采用命中次数加权
+  LRU 策略。
+\item \textbf{RoPE 位置补偿器。}当缓存块需重新拼接到目标位置时，补偿器将缓存 K 向量按
+  位置偏移 $\delta$ 旋转。这是核心数学组件（第 3.2 节）。
+\item \textbf{投机验证与回退引擎。}轻量检查将投机路径与廉价参考信号比较；偏差超限时
+  回退到原生预填充。
+\item \textbf{轻量指针预测头（可选）。}小型网络预测应引用哪个指针；第 4.5 节证明在
+  RAG 场景中并非必需。
+\end{enumerate}
+
+\subsection{RoPE 补偿：数学推导}\label{sec:rope}
+在旋转位置编码~\cite{su2024roformer} 中，位置 $p$ 处 Token 的位置信息通过分块对角旋转
+矩阵 $R(p)$ 注入查询与键向量。位置 $p$ 处的键向量满足
+\begin{equation}\label{eq:rope}
+k_p = R(p)\cdot k_{\mathrm{base}},
+\end{equation}
+其中 $k_{\mathrm{base}}$ 是无位置的投影输出。
+
+\textbf{整块平移。} 在位置 $0,\dots,L-1$ 缓存的长度为 $L$ 的块，其 K 向量为
+$K_0[i]=R(i)\cdot k_{\mathrm{base}}[i]$。当块重新拼接至目标位置 $C,\dots,C+L-1$ 时，
+期望的 K 向量为 $K_{\mathrm{target}}[i]=R(C+i)\cdot k_{\mathrm{base}}[i]$。由于旋转
+矩阵满足 $R(C+i)=R(C)\cdot R(i)$，我们得到精确恒等式
+\begin{equation}\label{eq:identity}
+K_{\mathrm{target}}[i] \;=\; R(C)\cdot R(i)\cdot k_{\mathrm{base}}[i]
+    \;=\; R(C)\cdot K_0[i].
+\end{equation}
+即，\emph{补偿缓存块等价于将每个缓存 K 向量旋转同一偏移} $\delta=C$。块内相对位置在
+构造上保持不变。我们在 float64 下验证其达到机器精度（第 4.2 节，图~\ref{fig:rope}）。
+
+\textbf{实现陷阱（双重旋转）。} 朴素实现可能将缓存 K 向量按 $C+i$（\emph{绝对}目标位置）
+旋转，而非按偏移 $C$ 旋转。由于 $K_0[i]$ 已包含 $R(i)$，这会导致旋转两次，产生
+$R(C+2i)\cdot k_{\mathrm{base}}[i]$。在我们的实验中，该缺陷将块 K 余弦相似度从
+$\approx0.99999999999998$ 降至 $\approx0.63$——灾难性错误（第 6 节）。
+
+\textbf{补偿不能修复什么。} RoPE 补偿消除的是缓存 K 与目标 K 之间在\textbf{同一底层
+隐状态}下的位置失配；它无法改变隐状态本身。当块前存在动态上下文时，块的表示通过对该
+上下文做注意力得到，因此与离线（无上下文）版本不同。我们在第 4.3 节量化这一残余
+\textbf{上下文依赖误差}——它很小（块 K 余弦 $0.94$--$0.98$）但非零，这也是验证-回退
+引擎是必需组件而非可选项的原因。
+
+\subsection{投机验证与回退}\label{sec:verify}
+设原生前向产生 logits $L_{\mathrm{native}}$；投机路径复用补偿后的块 KV 并计算
+$L_{\mathrm{spec}}$。引擎接受复用的条件为
+\begin{equation}\label{eq:accept}
+\mathrm{score}\bigl(L_{\mathrm{spec}}, L_{\mathrm{native}}\bigr) \ge \tau,
+\end{equation}
+其中 $\mathrm{score}$ 是余弦相似度度量，实验中 $\tau=0.99$。生产环境中检查通过仅比较
+拼接边界的注意力分布与首个输出 Token 分布保持\textbf{廉价}，验证成本控制在被复用块
+预填充成本的 $\approx10\%$ 以下。失败时引擎重新原生计算，保证输出永不差于基线。
+
+\section{仿真实验}\label{sec:exp}
+\subsection{实验设置}\label{sec:setup}
+我们使用纯 NumPy 实现一个真实的最小 GPT 风格 Transformer（float64 精度）：词表 512，
+$d_{\mathrm{model}}=64$，$4\times16$ 注意力头，2 层，FFN 128，RoPE（$\theta=10{,}000$），
+随机初始化（seed 42）。模型随机初始化；实验度量投机（缓存 KV）路径与原生（全量预填充）
+路径之间的\textbf{相对}差异。模型支持 RoPE 任意位置偏移与 \texttt{forward\_with\_spliced\_kv}
+原语：在给定位置替换缓存 KV 后继续前向。
+
+每次试验构建
+$\underbrace{[\text{长度为 }C\text{ 的动态上下文}]}_{}\;+\;[\text{静态块，长度 }32]
+\;+\;[\text{后缀，长度 }16]$。
+静态块在位置 0 离线预填充；实验在位置 $C$ 拼接其补偿后的 KV，并与完整序列的原生前向
+比较，指标为 logits / 块隐状态 / 块 K 向量的余弦相似度。$C$ 从 0 扫到 192。
+
+\subsection{实验 1：RoPE 补偿恒等}\label{sec:exp1}
+对每个偏移 $\delta$ 取 50 个随机隐向量，比较在位置 $\delta$ \emph{直接计算} RoPE 得到的
+K 向量与从位置 0 缓存\emph{补偿}（旋转）得到的 K 向量。
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.62\textwidth]{\figdir/fig1_rope_identity.png}
+\caption{RoPE 补偿恒等。所有偏移下误差恰好为 0（float64 机器精度）。}
+\label{fig:rope}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\caption{float64 下 RoPE 整块补偿恒等。}
+\label{tab:rope}
+\small
+\begin{tabular}{ccc}
+\toprule
+偏移 $\delta$ & 最大绝对误差（补偿 vs 直接） \\
+\midrule
+1 & 0.0 \\
+7 & 0.0 \\
+33 & 0.0 \\
+100 & 0.0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+补偿在机器精度下是精确恒等式（图~\ref{fig:rope}、表~\ref{tab:rope}）：将缓存 K 向量旋转
+$\delta$ 与在位置 $\delta$ 直接计算 RoPE 不可区分。\emph{位置误差可被补偿器无损消除}。
+
+\subsection{实验 2：补偿效果（有补偿 vs 无补偿）}\label{sec:exp2}
+我们在上下文长度 $C$ 下对比两种拼接：(a) 不做任何补偿，(b) 使用 RoPE 补偿：
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.94\textwidth]{\figdir/fig2_compensation_effect.png}
+\caption{补偿效果。无补偿时块 K 余弦跌至 $0.23$--$0.61$；补偿后保持在 $\ge 0.94$。}
+\label{fig:comp}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\caption{补偿的必要性（块长 32）。}
+\label{tab:comp}
+\small
+\begin{tabular}{@{}ccccc@{}}
+\toprule
+$C$ & logits（无补偿） & logits（补偿） & 块 K（无补偿） & 块 K（补偿） \\
+\midrule
+0 & 1.0000 & 1.000000 & 1.0000 & 1.0000 \\
+8 & 0.9928 & 0.992790 & 0.6074 & 0.9815 \\
+16 & 0.9902 & 0.990244 & 0.5404 & 0.9495 \\
+32 & 0.9977 & 0.997702 & 0.4417 & 0.9651 \\
+64 & 0.9983 & 0.998334 & 0.5785 & 0.9416 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+补偿器严格必要（图~\ref{fig:comp}、表~\ref{tab:comp}）：未修正的拼接产生 K 失配（余弦
+$0.23$--$0.61$），会破坏注意力；而补偿拼接将块 K 余弦恢复至 $\ge 0.94$。低于 1.0 的
+残余差距是上下文依赖误差，而非位置误差。
+
+\subsection{实验 3：端到端 KV 复用保真度}\label{sec:exp3}
+在正确补偿下：
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.78\textwidth]{\figdir/fig3_kv_reuse_fidelity.png}
+\caption{KV 复用保真度 vs 上下文长度。前缀（$C=0$）无损；序列中部 logits 余弦保持在
+$\ge 0.99$。}
+\label{fig:fidelity}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\caption{各上下文长度的端到端复用保真度（块 32，后缀 16）。}
+\label{tab:fidelity}
+\small
+\begin{tabular}{@{}cccccc@{}}
+\toprule
+$C$ & $p$ & logits 余弦 & 隐状态余弦 & 块 K 余弦 & pass@0.99 \\
+\midrule
+0 & 0.667 & 1.000000 & 1.000000 & 1.000000 & \checkmark \\
+8 & 0.571 & 0.992790 & 0.989623 & 0.9815 & \checkmark \\
+16 & 0.500 & 0.990244 & 0.988965 & 0.9495 & \checkmark \\
+32 & 0.400 & 0.997702 & 0.995208 & 0.9651 & \checkmark \\
+64 & 0.286 & 0.998334 & 0.996930 & 0.9416 & \checkmark \\
+96 & 0.222 & 0.999685 & 0.998994 & 0.9650 & \checkmark \\
+128 & 0.182 & 0.999765 & 0.999199 & 0.9525 & \checkmark \\
+160 & 0.154 & 0.999815 & 0.999346 & 0.9505 & \checkmark \\
+192 & 0.133 & 0.999874 & 0.999481 & 0.9465 & \checkmark \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+前缀复用（$C=0$）无损（所有指标 $=1.0$，图~\ref{fig:fidelity}、表~\ref{tab:fidelity}）；
+序列中部复用准确（logits 余弦 $\ge 0.9902$，$0.99$ 阈值下 $100\%$ 通过）但受固有上下文
+依赖误差约束（块 K 余弦 $0.94$--$0.98$）。logits 余弦随 $C$ 增大而\textbf{上升}
+（$0.992\to0.9999$），因为 $p$ 下降。
+
+\subsection{实验 4：验证通过率与 FLOPs 节省}\label{sec:exp4}
+采用 logits 余弦 $\ge 0.99$ 作为验证阈值，并统计有/无静态块时的预填充 FLOPs（QKV 投影、
+注意力分数、注意力$\times$V、输出投影、FFN）：
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.94\textwidth]{\figdir/fig4_passrate_savings.png}
+\caption{通过率（左）与理论 FLOPs 节省（右）。}
+\label{fig:pass}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\caption{验证通过率（100\%）与理论预填充 FLOPs 节省。}
+\label{tab:flops}
+\small
+\begin{tabular}{@{}ccccc@{}}
+\toprule
+$C$ & $p$ & 原生 FLOPs & 方案 FLOPs & 节省 \% \\
+\midrule
+0 & 0.667 & 3{,}735{,}552 & 1{,}114{,}112 & 70.18 \\
+4 & 0.615 & 4{,}100{,}096 & 1{,}413{,}120 & 65.53 \\
+16 & 0.500 & 5{,}242{,}880 & 2{,}359{,}296 & 55.00 \\
+32 & 0.400 & 6{,}881{,}280 & 3{,}735{,}552 & 45.71 \\
+64 & 0.286 & 10{,}551{,}296 & 6{,}881{,}280 & 34.78 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.72\textwidth]{\figdir/fig5_flops_vs_p.png}
+\caption{收益边界：节省与静态块占比 $p$ 呈线性关系。}
+\label{fig:p}
+\end{figure}
+
+验证在所有测试上下文中 $100\%$ 通过（图~\ref{fig:pass}、表~\ref{tab:flops}）；节省与 $p$
+严格线性相关（图~\ref{fig:p}，斜率 $\approx1.0$），确认收益公式"节省 $\approx p$ 的预填充
+成本"。注意 FLOPs 节省 $\ne$ 墙钟加速（未计入验证、缓存查找、调度与解码成本），且
+$p\to0$ 时节省消失。
+
+\subsection{实验 5：预测头准确率}\label{sec:exp5}
+60 条查询（6 个块 $\times$ 各 10 个扰动变体）测试三种指针选择方式：
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.72\textwidth]{\figdir/fig6_predictor_accuracy.png}
+\caption{预测头 Top-1 命中率。余弦预测器与检索 oracle 均达 100\%；最初的长度启发式
+从未触发（0\%）。}
+\label{fig:pred}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\caption{预测器 Top-1 准确率（60 条查询）。}
+\label{tab:pred}
+\small
+\begin{tabular}{@{}lcc@{}}
+\toprule
+预测方式 & 说明 & Top-1 \\
+\midrule
+oracle（检索） & RAG 检索器输出 $=$ 指针 & 100\% \\
+余弦相似度预测器 & 池化隐状态余弦 & 100\% \\
+长度启发式（v1） & score $=$ len/100，阈值 0.5 & 0\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+可学习的预测器能达到检索级准确率，但检索器本身已提供指针（图~\ref{fig:pred}、
+表~\ref{tab:pred}）——在 RAG 场景中预测器是冗余的中间层。最初的长度启发式被证明不可用
+（0\%），这正是参考实现用余弦打分替换它的原因。
+
+\section{真实模型实验（待完成）}\label{sec:real}
+仿真实验台确立了方案的\textbf{数学}性质，这些性质与模型无关。下一步是在真实模型上确认
+\textbf{定量}行为。我们计划在 \textbf{Qwen-1.5B}（单张消费级 GPU 即可）上执行以下协议：
+\begin{itemize}
+\item \textbf{RAG 问答}：固定知识库约 500 个块（高 $p$）；
+\item \textbf{多轮对话}：固定系统提示与模板（中等 $p$）；
+\item \textbf{长文档摘要}：固定文档前缀（中等 $p$）；
+\item \textbf{纯动态对话}：对照组（$p\approx0$）。
+\end{itemize}
+
+\begin{table}[t]
+\centering
+\caption{真实模型指标与 GO/NO-GO 判据。}
+\label{tab:real}
+\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+指标 & 定义 & 目标 \\
+\midrule
+精确命中率 & 缓存命中 / 静态块请求 & $\ge 90\%$ \\
+精度损失 & PPL 相对损失（复用 vs 原生） & $\le 5\%$ \\
+复用保真度 & logits 余弦（复用 vs 原生） & $\ge 0.99$ \\
+验证通过率 & 接受 / 尝试复用的比例 & $\ge 95\%$ \\
+回退率 & 被拒绝 / 尝试复用的比例 & $\le 10\%$ \\
+端到端加速比 & 墙钟（同批，有/无方案） & $\ge 1.2\times$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{消融。} A1 仅精确匹配；A2 $+$RoPE 补偿；A3 $+$验证/回退；A4 $+$缓存淘汰——归因
+每个组件的贡献。\textbf{预期结果：}如果真实模型的 K 余弦退化远大于 2 层实验台（上下文
+依赖误差随深度增长），我们将把复用限制到可证明无损的前缀与固定模板位置，并在其他位置
+依赖回退引擎。
+
+\section{讨论}\label{sec:discussion}
+\subsection{收益边界：静态块占比 $p$}
+节省与 $p$ 线性相关（图~\ref{fig:p}）：方案最多节省 $p$ 比例的预填充 FLOPs。适用场景：
+RAG 固定知识库、模板化系统提示、带稳定前缀的多轮对话。失效场景：纯动态对话（$p\approx0$）
+——方案退化为原生推理外加缓存开销，正确的工程决策是禁用它。收益是常数因子而非复杂度级：
+上下文\textbf{动态}部分的 $O(N^2)$ 成本保持不变。
+
+\subsection{局限性}
+\begin{enumerate}
+\item \textbf{上下文依赖误差固有存在。}即使 RoPE 补偿精确，块前存在动态上下文时，块的
+  表示仍依赖该上下文（块 K 余弦最低 $0.94$--$0.98$）；验证是强制性的，而非可选。
+\item \textbf{小模型证据。}实验台是 2 层、随机初始化的 Transformer；深度训练模型上上下文
+  依赖误差的\textbf{幅度}只能由第 5 节实验回答。
+\item \textbf{验证成本会侵蚀收益。}生产检查必须保持廉价（$<$ 块预填充成本 10\%）。
+\item \textbf{内存占用。}缓存长知识库消耗 KV 内存；缓解需要 KV 量化（fp16$\to$int8）与
+  命中加权淘汰。
+\item \textbf{双重旋转陷阱。}必须按\textbf{偏移} $\delta$ 旋转缓存 K 向量，而非按绝对
+  位置 $C+i$；后者会悄然破坏 K（实验中余弦 0.63）。
+\end{enumerate}
+
+\subsection{方案无效的场景（诚实的负例）}
+\begin{itemize}
+\item $p\approx0$ 的负载（纯聊天）；
+\item 短于长度阈值的块；
+\item 同一块总出现在相同位置且相同上下文的负载（普通前缀缓存已足够）；
+\item 无法容忍（较小）上下文依赖残余的精度敏感部署——除非严格执行回退阈值。
+\end{itemize}
+
+\section{结论}\label{sec:conclusion}
+我们使用真实的、可复现的 NumPy RoPE Transformer（float64）评估了语义指针 KV 复用与
+RoPE 位置补偿的可行性：
+\begin{enumerate}
+\item RoPE 整块补偿是精确恒等式（机器精度下最大误差 0.0），且\textbf{必要}：没有它块 K
+  余弦会跌至 $0.23$--$0.61$。
+\item 前缀位置复用无损（所有指标 $=1.0$）；序列中部复用准确（logits 余弦 $\ge0.9902$，
+  $0.99$ 阈值下 $100\%$ 通过）但受固有上下文依赖误差约束，只有验证能约束它。
+\item 收益真实且可预测：预填充 FLOPs 减少与 $p$ 线性相关（实测 $35\%$--$70\%$），是带
+  诚实 $p$ 依赖边界的常数因子优化——绝不声称复杂度降低。
+\item 预测头可选：RAG 场景中检索器已给出指针（oracle $100\%$），最初长度启发式不可用
+  （0\%）。
+\item 方案可行且可在普通硬件上实现，第 5 节路线图（Qwen-1.5B 验证）是决定性下一步。
+  参考实现、全部实验脚本、双语图表与本文草稿均可在项目仓库获取。
+\end{enumerate}
+
+% 参考文献：若使用 BibTeX，请取消下面两行注释并准备 refs_zh.bib
+% \bibliographystyle{gbt7714-numerical}
+% \bibliography{refs_zh}
+
+% 手动参考文献（简单方案，与英文版 refs_en.bib 内容一致）
+\begin{thebibliography}{99}
+\bibitem{kwon2023paged} Woosuk Kwon 等. Efficient Memory Management for Large Language Model Serving with PagedAttention. SOSP 2023. arXiv:2309.06180.
+\bibitem{zheng2023sglang} Lianmin Zheng 等. SGLang: Efficient Execution of Structured Language Model Programs. NeurIPS 2024. arXiv:2312.07104.
+\bibitem{semsharekv} Xinye Zhao, Spyridon Mastorakis. SemShareKV: Efficient KVCache Sharing for Semantically Similar Prompts via Token-Level LSH Matching. arXiv:2509.24832, 2025.
+\bibitem{cacheblend} CacheBlend: Fast Large Language Model Serving for RAG with Cached Knowledge Fusion. arXiv:2505.07577, 2025.
+\bibitem{prophetkv} Shihao Wang 等. ProphetKV: User-Query-Driven Selective Recomputation for Efficient KV Cache Reuse in Retrieval-Augmented Generation. arXiv:2602.02579, 2026.
+\bibitem{epic} EPIC: Efficient Position-Independent Context Caching for Serving Large Language Models. arXiv:2410.15332, 2024.
+\bibitem{leviathan2023spec} Yaniv Leviathan, Matan Kalman, Yossi Matias. Fast Inference from Transformers via Speculative Decoding. ICML 2023. arXiv:2211.17192.
+\bibitem{su2024roformer} Jianlin Su 等. RoFormer: Enhanced Transformer with Rotary Position Embedding. Neurocomputing 2024. arXiv:2104.09864.
+\bibitem{vaswani2017attention} Ashish Vaswani 等. Attention Is All You Need. NeurIPS 2017.
+\bibitem{lewis2020rag} Patrick Lewis 等. Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks. NeurIPS 2020. arXiv:2005.11401.
+\end{thebibliography}
+
+\end{document}

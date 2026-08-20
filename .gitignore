@@ -1,0 +1,32 @@
+# ===== Python =====
+__pycache__/
+*.py[cod]
+*.pkl
+*.egg-info/
+.venv/
+venv/
+
+# ===== 操作系统 =====
+.DS_Store
+Thumbs.db
+
+# ===== 二进制交付物（不进入 GitHub）=====
+*.docx
+*.png
+*.log
+
+# ===== 实验图表目录 =====
+experiments/figures/
+experiments/figures_cn/
+experiments/figures_en/
+
+# ===== Word 文档生成/校验工具脚本（本地交付物工具）=====
+regenerate_docx.py
+verify_artifacts.py
+verify_docx.py
+verify_docx_format.py
+verify_justify.py
+verify_paper_artifacts.py
+verify_paper_docx.py
+scripts/make_word_report.py
+scripts/make_paper_docx.py

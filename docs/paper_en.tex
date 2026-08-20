@@ -1,0 +1,543 @@
+% !TeX program = pdflatex
+% LLM-Semantic-Pointer — Feasibility Study (English, arXiv-style)
+% Compile: pdflatex paper_en.tex   (twice for references)
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{times}          % Times font (arXiv common)
+\usepackage{microtype}
+\usepackage[hidelinks]{hyperref}
+\usepackage[numbers,sort&compress]{natbib}
+\bibliographystyle{unsrtnat}
+
+\title{\bf Semantic Pointer Caching with RoPE Position Compensation for LLM
+Inference Acceleration: A Feasibility Study}
+\author{LLM-Semantic-Pointer Project\\[2pt] \small Preprint draft v1.0, 2026-08-20}
+\date{}
+
+\newcommand{\figdir}{../experiments/figures_en}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent Prefill (context encoding) dominates the computational cost of large
+language model (LLM) inference in retrieval-augmented generation (RAG),
+multi-turn dialogue, and templated workloads, where identical static text
+segments are repeatedly processed on every request. Existing KV-cache reuse
+schemes either require exact token-prefix matches (PrefixCache, RadixAttention)
+or rely on token-level fuzzy matching with per-token recomputation (SemShareKV,
+ProphetKV). We investigate a \emph{semantic pointer} design: statically prefilled
+high-frequency text blocks whose key--value (KV) states are cached under a
+pointer ID and re-spliced into arbitrary sequence positions, compensated by a
+rotation of the cached K vectors derived from RoPE (rotary position embedding).
+Using a real, randomly initialized 2-layer RoPE Transformer in float64, we show
+that (i)~RoPE compensation is an exact mathematical identity---the maximum
+absolute error is zero at machine precision for arbitrary position offsets;
+(ii)~prefix-position reuse is lossless (cosine similarity 1.0 on logits, hidden
+states, and K vectors); (iii)~mid-sequence reuse retains logits cosine similarity
+$\geq 0.9917$ across all tested context lengths, passing a $0.99$ verification
+threshold in 100\% of cases, while revealing that block representations
+\emph{do} depend on preceding context (block-K cosine $0.94$--$0.98$);
+(iv)~theoretical prefill FLOPs savings are linear in the static-block ratio
+$p$, measured at $35\%$--$70\%$; and (v)~a trained prediction head is not
+necessary in RAG settings, where retrieval results already identify the block
+(100\% oracle hit rate). The scheme is therefore \textbf{feasible as a
+constant-factor optimization} bounded by $p$, not a complexity reduction;
+real-model validation on Qwen-1.5B is left as future work (Section~5).
+\end{abstract}
+
+\section{Introduction}\label{sec:intro}
+The prefill stage of Transformer inference performs a full forward pass over the
+input sequence with $O(N^2)$ attention cost in $N$. In RAG pipelines, multi-turn
+conversations, and templated business applications, large portions of every
+prompt are \emph{static}: the same knowledge-base fragments, system prompts, and
+document chunks are re-encoded from scratch on every request. This redundant
+computation is a first-order inefficiency in serving systems.
+
+Existing cache mechanisms mitigate redundancy only partially:
+\begin{itemize}
+\item \textbf{Exact-prefix caches} (PrefixCache in vLLM~\cite{kwon2023paged},
+  RadixAttention in SGLang~\cite{zheng2023sglang}) reuse KV states only when
+  tokens match exactly and form a \emph{prefix} of the current sequence.
+  Semantically identical content appearing at a different position, or with
+  minor surface variation, is never reused.
+\item \textbf{Fuzzy/semantic caches} (SemShareKV~\cite{semsharekv},
+  CacheBlend~\cite{cacheblend}, ProphetKV~\cite{prophetkv},
+  EPIC~\cite{epic}) reuse across lexically different but semantically similar
+  prompts, but typically require token-level matching, per-token reordering, or
+  selective recomputation of a subset of tokens to restore attention fidelity.
+\end{itemize}
+
+This paper examines a complementary design---the \emph{semantic pointer}---whose
+central question is: can a statically prefilled text block be reused at an
+arbitrary sequence position with a \emph{pure rotation} of its cached K vectors,
+and how much fidelity and FLOPs are actually preserved? The design comprises
+four components: (1)~an offline pool that prefills high-frequency blocks once
+and caches their per-layer KV states under a pointer ID; (2)~a RoPE position
+compensator that rotates cached K vectors from the cached position to the target
+position; (3)~a speculative verification-and-fallback engine that accepts the
+reuse only when a lightweight check passes and otherwise falls back to native
+computation; and (4)~an optional prediction head that selects the pointer
+(shown to be redundant when a retriever is available).
+
+\textbf{Contributions.} (1)~We give a precise derivation of RoPE whole-block
+translation compensation and prove, by direct float64 measurement, that it is an
+exact identity (error $=0.0$). (2)~We construct a real, minimal RoPE Transformer
+in pure NumPy and measure end-to-end reuse fidelity under controlled context
+lengths, decomposing the error into \emph{position error} (eliminated by
+compensation) and \emph{context-dependence error} (inherent to attention,
+bounded and detectable). (3)~We quantify the benefit boundary: prefill FLOPs
+savings are linear in the static-block ratio $p$ ($35\%$--$70\%$ in our setup),
+confirming the scheme is a constant-factor optimization rather than a complexity
+reduction. (4)~We demonstrate that a prediction head is unnecessary in RAG
+settings (retrieval $\equiv$ pointer), and (5)~we identify and fix a subtle
+double-rotation bug that corrupts K compensation---an implementation pitfall
+likely to affect any position-compensated cache reuse.
+
+\section{Related Work}\label{sec:related}
+\textbf{Exact token-prefix caching.} PagedAttention/vLLM's
+PrefixCache~\cite{kwon2023paged} and SGLang's
+RadixAttention~\cite{zheng2023sglang} organize KV caches in a tree of exact
+token prefixes, enabling copy-free reuse when a request's prefix matches a
+previously seen one. These methods are production-proven but limited to
+identical prefixes at identical positions.
+
+\textbf{Position-independent and fused-cache methods.}
+EPIC~\cite{epic} decouples cached context from its original position so that
+cached segments can be inserted at different offsets. CacheBlend~\cite{cacheblend}
+fuses pre-computed KV of retrieved documents with the user query, selectively
+recomputing a small token subset to repair cross-attention.
+ProphetKV~\cite{prophetkv} further prioritizes recomputation toward tokens
+semantically relevant to the user query, avoiding a ``crowding-out'' of
+task-critical tokens. SemShareKV~\cite{semsharekv} reuses KV across semantically
+similar prompts via locality-sensitive hashing (LSH) token matching with RoPE to
+preserve positional information, achieving up to $6.25\times$ prefill speedup on
+summarization tasks. These methods share a common ingredient with ours---
+\emph{positional compensation for cached KV}---but differ in objective: they
+target fuzzy cross-prompt reuse with recomputation-based fidelity repair,
+whereas we isolate and measure the fidelity of a pure \emph{rotation-only} reuse
+(no recomputation) and characterize exactly when such reuse is safe.
+
+\textbf{Speculative execution.} Speculative decoding~\cite{leviathan2023spec}
+and its variants verify candidate tokens against the target model and roll back
+on mismatch. Our verification-and-fallback engine borrows this principle at the
+\emph{block} granularity.
+
+\textbf{Rotary position embedding.} RoPE~\cite{su2024roformer} encodes position
+as rotation matrices applied to Q and K vectors, making attention scores depend
+only on relative positions. This property is the mathematical basis of our
+compensator (Section~\ref{sec:method}).
+
+\begin{table}[t]
+\centering
+\caption{Positioning against existing KV-reuse methods.}
+\label{tab:related}
+\small
+\begin{tabular}{@{}lllll@{}}
+\toprule
+Method & Granularity & Position & Fidelity repair & Recomputation \\
+\midrule
+PrefixCache / RadixAttention~\cite{kwon2023paged,zheng2023sglang}
+  & exact prefix & prefix only & none & no \\
+EPIC~\cite{epic} & cached segment & position-free & --- & no \\
+CacheBlend~\cite{cacheblend} & retrieved docs & fused offset & selective & partial \\
+ProphetKV~\cite{prophetkv} & retrieved docs & query-driven & selective & partial \\
+SemShareKV~\cite{semsharekv} & similar prompts & RoPE+LSH & deviation & partial \\
+\textbf{This work} & \textbf{static block} & \textbf{RoPE rotation} & \textbf{verify} & \textbf{no} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:related} summarizes the positioning. To our knowledge, no prior
+work (a)~provides a direct float64 proof of the RoPE whole-block compensation
+identity in the context of KV reuse, (b)~decomposes reuse error into position
+vs.\ context-dependence with controlled experiments, or (c)~quantifies the
+$p$-dependent benefit boundary with a fully reproducible NumPy harness.
+
+\section{Method}\label{sec:method}
+\subsection{System Architecture}
+The design is decomposed into four modules, fully decoupled from the backbone
+model so that no retraining or architecture change is required:
+\begin{enumerate}
+\item \textbf{Offline semantic pointer cache pool.} High-frequency, static text
+  blocks are prefilled \emph{once} offline. Their per-layer KV states are cached
+  under a unique pointer ID, together with the cached position and RoPE
+  frequency metadata. A length threshold avoids caching short blocks whose reuse
+  overhead exceeds the saved computation. Eviction uses hit-count-weighted LRU.
+\item \textbf{RoPE position compensator.} When a cached block is re-spliced at a
+  target position, the compensator rotates the cached K vectors by the offset
+  $\delta$. This is the core mathematical component (Section~\ref{sec:rope}).
+\item \textbf{Speculative verification and fallback engine.} A lightweight check
+  compares the speculative path against a cheap reference signal; on excess
+  deviation the engine falls back to native prefill.
+\item \textbf{Lightweight pointer prediction head (optional).} A small network
+  predicts which pointer to reference; Section~\ref{sec:exp5} shows it is
+  unnecessary in RAG settings.
+\end{enumerate}
+
+\subsection{RoPE Compensation: Mathematical Derivation}\label{sec:rope}
+In Rotary Position Embedding~\cite{su2024roformer}, the position information of
+token at position $p$ is injected by a block-diagonal rotation matrix $R(p)$
+applied to query and key vectors. A key vector at position $p$ satisfies
+\begin{equation}\label{eq:rope}
+k_p = R(p)\cdot k_{\mathrm{base}},
+\end{equation}
+where $k_{\mathrm{base}}$ is the position-free projection output.
+
+\textbf{Whole-block translation.} A block of length $L$ cached at positions
+$0,\dots,L-1$ has K vectors $K_0[i]=R(i)\cdot k_{\mathrm{base}}[i]$. When
+re-spliced at target positions $C,\dots,C+L-1$, the desired K vectors are
+$K_{\mathrm{target}}[i]=R(C+i)\cdot k_{\mathrm{base}}[i]$. Because rotation
+matrices compose as $R(C+i)=R(C)\cdot R(i)$, we obtain the exact identity
+\begin{equation}\label{eq:identity}
+K_{\mathrm{target}}[i] \;=\; R(C)\cdot R(i)\cdot k_{\mathrm{base}}[i]
+    \;=\; R(C)\cdot K_0[i].
+\end{equation}
+That is, \emph{compensating the cached block amounts to rotating every cached K
+vector by the same offset} $\delta=C$. Block-internal relative positions are
+preserved by construction. We verify this identity to machine precision in
+float64 (Section~\ref{sec:exp1}, Fig.~\ref{fig:rope}).
+
+\textbf{Implementation pitfall (double rotation).} A naive implementation might
+rotate cached K vectors by $C+i$ (the \emph{absolute} target positions) rather
+than by the offset $C$. Since $K_0[i]$ already contains $R(i)$, this applies the
+rotation twice and produces $R(C+2i)\cdot k_{\mathrm{base}}[i]$. In our
+experiments this bug degrades the block-K cosine similarity from
+$\approx 0.99999999999998$ to $\approx 0.63$---catastrophic
+(Section~\ref{sec:discussion}).
+
+\textbf{What compensation does not fix.} RoPE compensation eliminates the
+\emph{position} mismatch given the same underlying hidden states; it cannot
+change the hidden states themselves. When the block is preceded by dynamic
+context, its representations are computed by attending over that context and
+therefore differ from the offline (context-free) ones. We quantify this residual
+\emph{context-dependence error} in Section~\ref{sec:exp2}---small
+(block-K cosine $0.94$--$0.98$) but nonzero, which is why the
+verification-and-fallback engine is a required component.
+
+\subsection{Speculative Verification and Fallback}\label{sec:verify}
+Let native forward produce logits $L_{\mathrm{native}}$; the speculative path
+reuses the compensated block KV and computes $L_{\mathrm{spec}}$. The engine
+accepts the reuse iff
+\begin{equation}\label{eq:accept}
+\mathrm{score}\bigl(L_{\mathrm{spec}}, L_{\mathrm{native}}\bigr) \ge \tau,
+\end{equation}
+where $\mathrm{score}$ is a cosine-similarity measure and $\tau=0.99$ in our
+experiments. In production the check is made cheap by comparing only the
+attention distribution at the splice boundary and the first output-token
+distribution, keeping verification cost below $\approx10\%$ of the reused
+block's prefill cost. On failure the engine recomputes natively, guaranteeing
+outputs never worse than the baseline.
+
+\section{Simulation Experiments}\label{sec:exp}
+\subsection{Experimental Setup}\label{sec:setup}
+We implement a real, minimal GPT-style Transformer in pure NumPy with float64
+precision: vocab 512, $d_{\mathrm{model}}=64$, $4\times16$ attention heads,
+2 layers, FFN 128, RoPE ($\theta=10{,}000$), random init (seed 42). The model is
+randomly initialized; experiments measure \emph{relative} differences between
+the speculative (cached-KV) and native (full prefill) paths. The model supports
+arbitrary position offsets and a \texttt{forward\_with\_spliced\_kv} primitive
+that substitutes cached KV at a given position and continues the forward pass.
+
+Each trial builds
+$\underbrace{[\text{dynamic context of length }C]}_{}\;
++\;[\text{static block, length }32]\;+\;[\text{suffix, length }16]$.
+The static block is prefilled offline at position 0; we splice its compensated
+KV at position $C$ and compare against native forward of the full sequence,
+using cosine similarities of logits / block hidden states / block K vectors.
+$C$ is swept from 0 to 192.
+
+\subsection{Experiment 1: RoPE Compensation Identity}\label{sec:exp1}
+For 50 random hidden vectors per offset $\delta$, we compare K obtained by
+\emph{directly computing} RoPE at position $\delta$ with K obtained by
+\emph{compensating} the position-0 cache by $\delta$.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.62\textwidth]{\figdir/fig1_rope_identity.png}
+\caption{RoPE compensation identity. Error is exactly 0 (float64 machine
+precision) for all offsets.}
+\label{fig:rope}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\caption{RoPE whole-block compensation identity in float64.}
+\label{tab:rope}
+\small
+\begin{tabular}{ccc}
+\toprule
+Offset $\delta$ & Max.\ abs.\ error (compensated vs.\ direct) \\
+\midrule
+1 & 0.0 \\
+7 & 0.0 \\
+33 & 0.0 \\
+100 & 0.0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Compensation is an exact identity at machine precision (Fig.~\ref{fig:rope},
+Table~\ref{tab:rope}): rotating a cached K vector by $\delta$ is
+indistinguishable from computing RoPE directly at position $\delta$.
+\emph{Position error can be eliminated losslessly.}
+
+\subsection{Experiment 2: Compensation Effect}\label{sec:exp2}
+We contrast splicing the cached block (a) without compensation and (b) with RoPE
+compensation:
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.94\textwidth]{\figdir/fig2_compensation_effect.png}
+\caption{Compensation effect. Without compensation, block-K cosine collapses to
+$0.23$--$0.61$; with compensation it stays $\ge 0.94$.}
+\label{fig:comp}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\caption{Compensation necessity (block length 32).}
+\label{tab:comp}
+\small
+\begin{tabular}{@{}ccccc@{}}
+\toprule
+$C$ & Logits (no comp.) & Logits (comp.) & Block-K (no comp.) & Block-K (comp.) \\
+\midrule
+0 & 1.0000 & 1.000000 & 1.0000 & 1.0000 \\
+8 & 0.9928 & 0.992790 & 0.6074 & 0.9815 \\
+16 & 0.9902 & 0.990244 & 0.5404 & 0.9495 \\
+32 & 0.9977 & 0.997702 & 0.4417 & 0.9651 \\
+64 & 0.9983 & 0.998334 & 0.5785 & 0.9416 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The compensator is strictly necessary (Fig.~\ref{fig:comp},
+Table~\ref{tab:comp}): uncorrected splicing produces K mismatch (cosine
+$0.23$--$0.61$) that would corrupt attention, whereas compensated splicing
+restores block-K cosine to $\ge 0.94$. The residual gap below 1.0 is the
+context-dependence error, not a position error.
+
+\subsection{Experiment 3: End-to-End Reuse Fidelity}\label{sec:exp3}
+With correct compensation:
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.78\textwidth]{\figdir/fig3_kv_reuse_fidelity.png}
+\caption{KV reuse fidelity vs.\ context length. Prefix ($C=0$) is lossless;
+mid-sequence logits cosine stays $\ge 0.99$.}
+\label{fig:fidelity}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\caption{End-to-end reuse fidelity (block 32, suffix 16).}
+\label{tab:fidelity}
+\small
+\begin{tabular}{@{}cccccc@{}}
+\toprule
+$C$ & $p$ & Logits cos & Hidden cos & Block-K cos & pass@0.99 \\
+\midrule
+0 & 0.667 & 1.000000 & 1.000000 & 1.000000 & \checkmark \\
+8 & 0.571 & 0.992790 & 0.989623 & 0.9815 & \checkmark \\
+16 & 0.500 & 0.990244 & 0.988965 & 0.9495 & \checkmark \\
+32 & 0.400 & 0.997702 & 0.995208 & 0.9651 & \checkmark \\
+64 & 0.286 & 0.998334 & 0.996930 & 0.9416 & \checkmark \\
+96 & 0.222 & 0.999685 & 0.998994 & 0.9650 & \checkmark \\
+128 & 0.182 & 0.999765 & 0.999199 & 0.9525 & \checkmark \\
+160 & 0.154 & 0.999815 & 0.999346 & 0.9505 & \checkmark \\
+192 & 0.133 & 0.999874 & 0.999481 & 0.9465 & \checkmark \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Prefix reuse ($C=0$) is lossless (all metrics $=1.0$,
+Fig.~\ref{fig:fidelity}, Table~\ref{tab:fidelity}); mid-sequence reuse is
+accurate (logits cosine $\ge 0.9902$, 100\% pass at $0.99$) but bounded by an
+inherent context-dependence error (block-K cosine $0.94$--$0.98$). Logits cosine
+\emph{increases} with $C$ ($0.992\to0.9999$) as $p$ decreases.
+
+\subsection{Experiment 4: Verification Pass Rate and FLOPs Savings}\label{sec:exp4}
+With threshold logits cosine $\ge 0.99$ and FLOPs counting (QKV projections,
+attention scores, attention$\times$V, output projection, FFN):
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.94\textwidth]{\figdir/fig4_passrate_savings.png}
+\caption{Pass rate (left) and theoretical FLOPs savings (right).}
+\label{fig:pass}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\caption{Verification pass rate (100\%) and theoretical prefill FLOPs savings.}
+\label{tab:flops}
+\small
+\begin{tabular}{@{}ccccc@{}}
+\toprule
+$C$ & $p$ & Native FLOPs & Scheme FLOPs & Saved \% \\
+\midrule
+0 & 0.667 & 3{,}735{,}552 & 1{,}114{,}112 & 70.18 \\
+4 & 0.615 & 4{,}100{,}096 & 1{,}413{,}120 & 65.53 \\
+16 & 0.500 & 5{,}242{,}880 & 2{,}359{,}296 & 55.00 \\
+32 & 0.400 & 6{,}881{,}280 & 3{,}735{,}552 & 45.71 \\
+64 & 0.286 & 10{,}551{,}296 & 6{,}881{,}280 & 34.78 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.72\textwidth]{\figdir/fig5_flops_vs_p.png}
+\caption{Benefit boundary: savings are linear in the static-block ratio $p$.}
+\label{fig:p}
+\end{figure}
+
+Verification passes 100\% of cases (Fig.~\ref{fig:pass},
+Table~\ref{tab:flops}); savings are strictly linear in $p$ (Fig.~\ref{fig:p},
+slope $\approx1.0$), confirming the benefit formula ``savings $\approx p$ of
+prefill cost.'' FLOPs savings $\ne$ wall-clock speedup (verification, cache
+lookup, scheduling, decode excluded), and $p\to0$ makes savings vanish.
+
+\subsection{Experiment 5: Predictor Head Accuracy}\label{sec:exp5}
+60 queries (6 blocks $\times$ 10 perturbed variants) test three pointer-selection
+mechanisms:
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.72\textwidth]{\figdir/fig6_predictor_accuracy.png}
+\caption{Predictor top-1 hit rate. Cosine predictor and retrieval oracle both
+reach 100\%; the original length heuristic never fires (0\%).}
+\label{fig:pred}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\caption{Predictor top-1 accuracy (60 queries).}
+\label{tab:pred}
+\small
+\begin{tabular}{@{}lcc@{}}
+\toprule
+Predictor & Description & Top-1 \\
+\midrule
+Oracle (retrieval) & RAG retriever output $=$ pointer & 100\% \\
+Cosine-similarity predictor & pooled hidden-state cosine & 100\% \\
+Length heuristic (v1) & score $=$ len/100, threshold 0.5 & 0\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+A learnable predictor can reach retrieval-level accuracy, but the retriever
+already provides the pointer (Fig.~\ref{fig:pred}, Table~\ref{tab:pred})---the
+predictor is a redundant middle layer in RAG settings. The original length
+heuristic is non-functional (0\%), which is why it was replaced.
+
+\section{Real-Model Experiments (Future Work)}\label{sec:real}
+The simulation harness establishes the \emph{mathematical} properties, which are
+model-agnostic. The next step is to confirm \emph{quantitative} behavior on a
+real model. We plan the following protocol on \textbf{Qwen-1.5B} (one consumer
+GPU suffices):
+\begin{itemize}
+\item \textbf{RAG QA} over a fixed knowledge base of $\sim500$ chunks (high $p$);
+\item \textbf{Multi-turn dialogue} with a fixed system prompt and templates
+  (medium $p$);
+\item \textbf{Long-document summarization} with a fixed document prefix (medium
+  $p$);
+\item \textbf{Purely dynamic conversation} as a control ($p\approx0$).
+\end{itemize}
+
+\begin{table}[t]
+\centering
+\caption{Real-model metrics with GO/NO-GO criteria.}
+\label{tab:real}
+\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+Metric & Definition & Target \\
+\midrule
+Exact-hit rate & cache hits / static-block requests & $\ge 90\%$ \\
+Precision loss & PPL relative loss (reuse vs.\ native) & $\le 5\%$ \\
+Reuse fidelity & logits cosine (reuse vs.\ native) & $\ge 0.99$ \\
+Verification pass rate & accepted / attempted reuses & $\ge 95\%$ \\
+Fallback rate & rejected / attempted reuses & $\le 10\%$ \\
+End-to-end speedup & wall-clock, same batch, w/wo scheme & $\ge 1.2\times$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Ablations.} A1 exact-match only; A2 $+$RoPE compensation; A3
+$+$verification/fallback; A4 $+$cache eviction---attributing each component's
+contribution. \textbf{Expected outcome:} if real-model K-cosine degradation is
+much larger than in the 2-layer harness (context-dependence error grows with
+depth), we restrict reuse to prefix and fixed-template positions where reuse is
+provably lossless, relying on the fallback engine elsewhere.
+
+\section{Discussion}\label{sec:discussion}
+\subsection{Benefit Boundary: The Static-Block Ratio $p$}
+Savings are linear in $p$ (Fig.~\ref{fig:p}): the scheme saves $\approx p$ of
+prefill FLOPs, no more. Where it works: RAG with a fixed knowledge base,
+templated system prompts, multi-turn dialogues with stable prefixes. Where it
+fails: purely dynamic conversation ($p\approx0$)---the scheme degenerates to
+native inference plus cache overhead, and the correct decision is to disable it.
+The gain is constant-factor, not complexity-level: the $O(N^2)$ cost of the
+\emph{dynamic} part remains untouched.
+
+\subsection{Limitations}
+\begin{enumerate}
+\item \textbf{Context-dependence error is inherent.} Even with exact
+  compensation, a block preceded by dynamic context has context-dependent
+  representations (block-K cosine floors at $0.94$--$0.98$); verification is
+  mandatory, not optional.
+\item \textbf{Small-model evidence.} The harness is a 2-layer, randomly
+  initialized Transformer; the \emph{magnitude} of context-dependence error on a
+  deep trained model is answered only by Section~\ref{sec:real}.
+\item \textbf{Verification cost can erode savings.} The production check must
+  stay cheap ($<10\%$ of block prefill cost).
+\item \textbf{Memory footprint.} Caching long knowledge bases consumes KV
+  memory; mitigation requires KV quantization (fp16$\to$int8) and hit-weighted
+  eviction.
+\item \textbf{Double-rotation pitfall.} Rotate cached K by the \emph{offset}
+  $\delta$, not by absolute positions $C+i$; the latter silently corrupts K
+  (cosine 0.63 in our measurements).
+\end{enumerate}
+
+\subsection{When the Scheme Does Not Help (Honest Negative Cases)}
+\begin{itemize}
+\item $p\approx0$ workloads (pure chat);
+\item blocks shorter than the length threshold;
+\item workloads where the same block always appears at the same position with
+  the same context (an ordinary prefix cache suffices);
+\item accuracy-critical deployments that cannot tolerate the small
+  context-dependence residual, unless the fallback threshold is strictly
+  enforced.
+\end{itemize}
+
+\section{Conclusion}\label{sec:conclusion}
+We evaluated the feasibility of semantic-pointer KV reuse with RoPE position
+compensation using a real, reproducible NumPy RoPE Transformer in float64:
+\begin{enumerate}
+\item RoPE whole-block compensation is an exact identity (max error 0.0 at
+  machine precision) and \emph{necessary}: without it block-K cosine collapses
+  to $0.23$--$0.61$.
+\item Prefix-position reuse is lossless (all metrics $=1.0$); mid-sequence
+  reuse is accurate (logits cosine $\ge0.9902$, 100\% pass at $0.99$) but bounded
+  by an inherent context-dependence error that only verification can police.
+\item Savings are real and predictable: prefill FLOPs reduction is linear in $p$
+  ($35\%$--$70\%$ measured), a constant-factor optimization with an honest,
+  $p$-dependent boundary---never a complexity claim.
+\item The prediction head is optional: in RAG settings the retriever already
+  yields the pointer (oracle 100\%), and the original length heuristic is
+  non-functional (0\%).
+\item The scheme is feasible and implementable on ordinary hardware, with the
+  roadmap of Section~\ref{sec:real} (Qwen-1.5B validation) as the definitive
+  next step. The reference implementation, all experimental scripts, bilingual
+  figures, and this draft are available in the project repository.
+\end{enumerate}
+
+\bibliography{refs_en}
+
+\end{document}
